@@ -160,7 +160,7 @@ def tmp(name):
 @case
 async def cpu_work_runs_in_parallel():
     """Pure Python CPU work: the pool beats running it in one process, and the event loop stays free."""
-    n = 2 * kosut._default.workers
+    n = max(2 * kosut._default.workers, 16)  # enough work to beat fixed costs on a small, fast machine
     t = time.perf_counter()
     for _ in range(n):
         fib(27)

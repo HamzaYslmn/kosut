@@ -1,6 +1,6 @@
 [project]
 name = "kosut"
-version = "1.0.0"
+version = "1.0.1"
 description = "Run heavy work from asyncio on worker processes: a cancel or timeout ends the job and every process it started, a crash fails only its own job. No dependencies."
 readme = "README.md"
 authors = [{ name = "Hamza Yeşilmen" }]

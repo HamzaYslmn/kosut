@@ -15,6 +15,7 @@ import time
 
 import kosut
 
+faulthandler.dump_traceback_later(120)  # a stall prints every thread's stack, in workers too
 CASES = []
 HERE = os.path.abspath(__file__)
 

@@ -3,7 +3,7 @@
 # kosut
 
 Run heavy work from asyncio without blocking the event loop: worker processes with cancel, timeouts and crash
-isolation, and threads, behind five calls. No dependencies.
+isolation, and threads, behind six calls. No call waits forever on a dead worker. No dependencies.
 
 ```bash
 uv add kosut
@@ -22,7 +22,7 @@ async def main():
     print(await kosut.pool(count_primes, 100_000))                 # one job on a worker process
     print(await kosut.map(count_primes, [10_000, 20_000, 30_000])) # many jobs in parallel, order kept
 
-if __name__ == "__main__":  # needed: workers import this file
+if __name__ == "__main__":  # needed: workers import this file (without it they stop with an error)
     asyncio.run(main())
 ```
 
@@ -34,7 +34,8 @@ if __name__ == "__main__":  # needed: workers import this file
 | run it over many items | `await kosut.map(fn, items)` |
 | run a long job, or one that may crash or leak memory | `await kosut.process(fn, *args, **kwargs)` |
 | run a program (a CLI, a compiled binary) | `await kosut.process(run_tool, args)`, where `run_tool` calls `subprocess.run` |
-| map over threads in sync code: calls that wait (I/O, a subprocess), or CPU work on free-threaded Python | `kosut.threads(fn, items)` |
+| run a call that waits (a file, a socket), or CPU work on free-threaded Python | `await kosut.thread(fn, *args, **kwargs)` |
+| map over threads from sync code, such as inside a job | `kosut.threads(fn, items)` |
 | start a coroutine and not wait for it | `kosut.background(coro)` |
 | keep heavy jobs from starving light ones | a second pool: `kosut.Kosut(workers=2)` |
 
@@ -51,18 +52,21 @@ async with asyncio.timeout(60):
 ```
 
 The OS then ends the job with every process it started: `SIGTERM` to its process group on Linux and macOS (a job can
-catch it to clean up), at once on Windows. A cancelled `pool` job's worker is replaced by a fresh one. The same
-happens if your program exits or crashes with jobs running, or a worker crashes: nothing is left behind.
+catch it to clean up; one that ignores it gets `SIGKILL` 5 s later), at once on Windows. A cancelled `pool` job's
+worker is replaced by a fresh one. The same happens if your program exits or crashes with jobs running, or a worker
+crashes: nothing is left behind, and your program's exit waits at most 5 s.
 
-On Linux and macOS, a job that ignores `SIGTERM` keeps running and keeps its worker, and your program waits for it at
-exit; so does a process that left the job's group (a daemon, a new session). The timeout also counts the wait for a
+A thread cannot be stopped: a cancelled `kosut.thread` returns at once and the call runs on, and exit does not wait for
+it. A process that left the job's group (a daemon, a new session) is not ended. The timeout also counts the wait for a
 free worker and a new worker's start (about 0.3 s, more with heavy imports).
 
 ## Errors
 
 - An exception in a job is raised at the `await`, with the worker's traceback attached.
 - A worker crash (segfault, out of memory) fails only its own job, with `kosut.WorkerDied` (`.exitcode`, `.pid`);
-  the pool replaces the worker.
+  the pool replaces the worker. A worker that dies before it serves says so (`.starting`), with the guard hint.
+- A worker still starting after 10 s is logged once as a warning; it is not stopped, since a slow import only needs
+  time.
 - `sys.exit()` in a job comes back as a `RuntimeError`; it never stops your program.
 
 ## Settings
@@ -70,7 +74,7 @@ free worker and a new worker's start (about 0.3 s, more with heavy imports).
 The module-level calls share a default pool; for other settings, make your own:
 
 ```python
-heavy = kosut.Kosut(workers=2, max_tasks=100)
+heavy = kosut.Kosut(workers=2)
 await heavy.pool(render, page)
 
 async with kosut.Kosut(workers=1) as k:   # its workers stop when the block ends
@@ -79,13 +83,10 @@ async with kosut.Kosut(workers=1) as k:   # its workers stop when the block ends
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `workers` | `$KOSUT_WORKERS`, else CPUs - 1 | `pool` and `map` jobs, and `threads`, at once; extra jobs wait their turn. `process` is not capped |
-| `max_tasks` | 0 (off) | replace a worker after this many jobs |
-| `idle_timeout` | 0 (off) | stop a worker idle this many seconds, to free its memory |
+| `workers` | `$KOSUT_WORKERS`, else CPUs - 1 | `pool` and `map` jobs, and `threads`, at once; extra jobs wait their turn. `process` and `thread` are not capped |
 
-CPUs respects the container's CPU limit (cgroup v2). `map` chunks its items by itself. On Linux and macOS workers run
-at a lower priority (nice 10), so the event loop gets the CPU first. Use a `Kosut` from one event loop at a time;
-`asyncio.run` after `asyncio.run` is fine.
+CPUs respects the container's CPU limit (cgroup v2). `map` chunks its items by itself. Use a `Kosut` from one event
+loop at a time; `asyncio.run` after `asyncio.run` is fine.
 
 ## Recipes
 
@@ -101,11 +102,19 @@ def predict(x):
 k = kosut.Kosut(workers=8)
 await asyncio.gather(*(k.pool(predict, 0) for _ in range(k.workers)))
 
-# a fresh process per job, at most 4 at once
-fresh = kosut.Kosut(workers=4, max_tasks=1)
+# a fresh process per job, at most 4 at once; the time limit counts from the job's turn
+limit = asyncio.Semaphore(4)
+async with limit:
+    async with asyncio.timeout(60):
+        await kosut.process(solve, job)
 
-# one call that only waits (a file, a socket), from async code: asyncio already has this
-await asyncio.to_thread(read_file, path)
+# results as they finish
+tasks = [asyncio.ensure_future(kosut.pool(f, x)) for x in xs]
+async for task in asyncio.as_completed(tasks):
+    print(await task)
+
+# from sync code: workers stay warm between runs
+results = asyncio.run(kosut.map(f, xs))
 ```
 
 `tests/use_cases.py` runs kosut with C and Rust extensions, binaries, subprocess trees, real segfaults and thousands

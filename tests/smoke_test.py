@@ -1,5 +1,6 @@
 """Run against the built wheel: `uv run --isolated --no-project --with dist/*.whl tests/smoke_test.py`."""
 import asyncio
+import faulthandler
 import gc
 import os
 import pickle
@@ -12,6 +13,8 @@ import time
 import weakref
 
 import kosut
+
+faulthandler.dump_traceback_later(120)  # a stall prints every thread's stack, in workers too
 
 if __name__ == "__mp_main__" and os.getenv("KOSUT_TEST_SLOW_START"):
     time.sleep(3)  # only the worker spawned while this is set: a slow start-up, like heavy imports under load
@@ -91,6 +94,25 @@ def touch(path):
     open(path, "w").write("ran")
 
 
+def ignores_term(path):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(path, "w").write("up")
+    time.sleep(60)
+
+
+def stop_iteration():
+    raise StopIteration
+
+
+UNGUARDED = """import asyncio, os, kosut
+def square(x): return x * x
+async def main():
+    if os.environ.get("COPY"): await asyncio.sleep(15)  # the second copy: a program that never calls kosut
+    os.environ["COPY"] = "1"; print(await kosut.pool(square, 3))
+asyncio.run(main())
+"""
+
+
 class Blob:
     pass
 
@@ -110,7 +132,7 @@ async def starting(run, *args):
     os.environ["KOSUT_TEST_SLOW_START"] = "1"
     before = set(kosut._live)
     task = asyncio.ensure_future(run(*args))
-    await wait_until(lambda: set(kosut._live) - before, "no worker spawned")
+    await wait_until(lambda: any(w.proc.pid for w in set(kosut._live) - before), "no worker spawned")
     del os.environ["KOSUT_TEST_SLOW_START"]
     (w,) = set(kosut._live) - before
     return w, task
@@ -254,24 +276,79 @@ async def main():
         gc.collect()
         assert ref() is None, "an idle worker kept its last job's arguments"
 
-    # settings: its own pool per Kosut, worker recycling, idle timeout, validation
-    async with kosut.Kosut(workers=1, max_tasks=1) as k:
-        assert len({await k.pool(pid) for _ in range(3)}) == 3, "max_tasks=1 reused a worker"
-    async with kosut.Kosut(workers=1, idle_timeout=0.3) as k:
-        await k.pool(square, 1)
-        await asyncio.sleep(0.8)
-        assert not k._idle, "idle_timeout left idle workers"
-    async with kosut.Kosut(workers=1, idle_timeout=60) as k:
+    # its own pool per Kosut; the per-job checks stop with their job
+    async with kosut.Kosut(workers=1) as k:
+        assert len({await k.pool(pid) for _ in range(3)}) == 1, "a warm worker was not reused"
         for _ in range(50):
             await k.pool(square, 1)
-        await asyncio.sleep(1.2)  # the per-job liveness timers expire after 1 s
-        assert len(asyncio.get_running_loop()._scheduled) <= 1, "one idle timer per job"
-    for bad in ({"workers": 0}, {"max_tasks": -1}, {"idle_timeout": -1}):
+        await asyncio.sleep(1.2)  # the per-job checks expire after 1 s
+        assert not asyncio.get_running_loop()._scheduled, "a finished job left its check running"
+    try:
+        kosut.Kosut(workers=0)
+        raise AssertionError("workers=0 must be refused")
+    except ValueError:
+        pass
+
+    # the waiter thread dies: the 1 s check still fails the job instead of hanging it
+    async with kosut.Kosut(workers=1) as k:
+        await k.pool(square, 1)
+        (w,) = k._idle
+        w.proc.join = None  # the waiter's error handler now raises inside the thread
         try:
-            kosut.Kosut(**bad)
-            raise AssertionError(f"{bad} must be refused")
-        except ValueError:
+            await asyncio.wait_for(k.pool(die), 10)
+            raise AssertionError("must fail")
+        except kosut.WorkerDied:
             pass
+        except TimeoutError:
+            raise AssertionError("a dead waiter thread hung the job")
+
+    if os.name != "nt":  # a cancelled job that ignores SIGTERM is killed after the grace, and frees its slot
+        flag = os.path.join(tempfile.mkdtemp(), "flag")
+        async with kosut.Kosut(workers=1) as k:
+            task = asyncio.ensure_future(k.pool(ignores_term, flag))
+            await wait_until(lambda: os.path.exists(flag), "the job never started")
+            task.cancel()
+            t = time.monotonic()
+            assert await asyncio.wait_for(k.pool(square, 3), 15) == 9
+            assert time.monotonic() - t < kosut._GRACE + 4, "the slot came back late"
+
+    # a main file without the guard: its copy in the worker starts a loop, and the call fails in seconds
+    script = os.path.join(tempfile.mkdtemp(), "unguarded.py")
+    open(script, "w").write(UNGUARDED)
+    t = time.monotonic()
+    run = subprocess.run([sys.executable, script], capture_output=True, text=True, timeout=30)
+    assert run.returncode and "died while starting" in run.stderr and "__main__" in run.stderr, run.stderr[-800:]
+    assert time.monotonic() - t < 10, f"an unguarded main took {time.monotonic() - t:.0f} s to fail"
+
+    # thread: a result, an error, a lambda; a cancel returns at once; odd exits do not hang the await
+    assert await kosut.thread(square, 3, times=2) == 18 and await kosut.thread(lambda: 5) == 5
+    try:
+        await kosut.thread(fail)
+        raise AssertionError("must raise")
+    except ValueError:
+        pass
+    for odd in (sys.exit, stop_iteration):
+        try:
+            await asyncio.wait_for(kosut.thread(odd), 5)
+            raise AssertionError("must raise")
+        except RuntimeError:
+            pass
+    later = threading.Event()
+    t = time.monotonic()
+    try:
+        await asyncio.wait_for(kosut.thread(lambda: (time.sleep(0.5), later.set())), 0.1)
+    except TimeoutError:
+        assert time.monotonic() - t < 0.3, "a cancelled thread call did not return at once"
+    await asyncio.sleep(0.6)
+    assert later.is_set(), "the thread call did not run on"
+    held = threading.Event()  # every thread of asyncio's shared pool is stuck: kosut.thread still runs
+    stuck = [asyncio.to_thread(held.wait) for _ in range(min(32, (os.process_cpu_count() or 1) + 4))]
+    stuck = [asyncio.ensure_future(s) for s in stuck]
+    try:
+        assert await asyncio.wait_for(kosut.thread(square, 3), 5) == 9
+    finally:
+        held.set()
+        await asyncio.gather(*stuck)
 
     # a closed Kosut refuses jobs, and a job still running at close does not bring its worker back
     k = kosut.Kosut(workers=1)
@@ -307,6 +384,19 @@ async def again():
 
 async def child_driver(beat, how):
     """Starts a job with a child, then leaves with the job still running: a normal exit, or dying on the spot."""
+    if how == "thread":  # a thread call still running at exit
+        with open(beat, "w") as f:
+            f.write("0")
+        try:
+            await asyncio.wait_for(kosut.thread(time.sleep, 600), 0.5)
+        except TimeoutError:
+            return
+    if how == "ignores":  # a job that ignores SIGTERM still running at exit
+        asyncio.ensure_future(kosut.pool(ignores_term, beat + ".flag"))
+        await wait_until(lambda: os.path.exists(beat + ".flag"), "the job never started")
+        with open(beat, "w") as f:
+            f.write("0")
+        return
     await started_with_child(kosut.pool, beat)
     if how == "dies":
         os._exit(0)  # no cleanup at all, like a crash
@@ -322,7 +412,7 @@ async def check_driver(how):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["exits"], ["dies"]):
+    if sys.argv[1:2] in (["exits"], ["dies"], ["thread"], ["ignores"]):
         # not asyncio.run, which would cancel the job: only kosut's exit hook may end it
         asyncio.new_event_loop().run_until_complete(child_driver(sys.argv[2], sys.argv[1]))
         sys.exit()
@@ -331,4 +421,9 @@ if __name__ == "__main__":
     took = asyncio.run(check_driver("exits"))
     assert took < 10, f"exit waited {took:.0f} s for a running job"
     asyncio.run(check_driver("dies"))
+    took = asyncio.run(check_driver("thread"))
+    assert took < 10, f"exit waited {took:.0f} s for a thread call"
+    if os.name != "nt":
+        took = asyncio.run(check_driver("ignores"))
+        assert took < kosut._GRACE + 8, f"exit waited {took:.0f} s for a job that ignores SIGTERM"
     print(f"kosut ok, {kosut._default.workers} workers")

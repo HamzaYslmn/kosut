@@ -3,10 +3,12 @@
     await kosut.pool(fn, *args)      CPU work on a warm worker process
     await kosut.map(fn, items)       the same over many items, order kept
     await kosut.process(fn, *args)   a job in a process of its own
+    kosut.threads(fn, items)         sync code: map over threads (waiting calls, or free-threaded Python)
     kosut.background(coro)           start a coroutine without waiting; a failure is logged
 
 Cancel a call, or time it out with asyncio.timeout(), and the OS ends the job with every process it started:
-SIGTERM on Linux and macOS (a job may catch it to clean up), at once on Windows. Another pool: Kosut(workers=2).
+SIGTERM on Linux and macOS (a job may catch it to clean up), at once on Windows. Another pool: Kosut(workers=2);
+the default pool's size: $KOSUT_WORKERS.
 """
 import asyncio
 import atexit
@@ -21,69 +23,104 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Coroutine, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-__all__ = ["Kosut", "WorkerDied", "background", "map", "pool", "process"]
-log = logging.getLogger("kosut")
-
-
-def _cpus() -> int:
-    """Usable CPUs: the affinity mask, capped by a container's CPU limit (os.process_cpu_count() misses that)."""
-    cpus = os.process_cpu_count() or 1
-    try:
-        with open("/sys/fs/cgroup/cpu.max") as f:
-            quota, period = f.read().split()  # "200000 100000", or "max 100000"
-        return max(1, min(cpus, int(quota) // int(period)))
-    except (OSError, ValueError):  # not Linux, or no limit
-        return cpus
-
-
-if os.name == "nt":  # a job object: ending it, or the caller dying, ends every process the worker started
+if os.name == "nt":
     import ctypes
     from ctypes import wintypes
 
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _k32.CreateJobObjectW.restype = _k32.OpenProcess.restype = wintypes.HANDLE
-    _k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-    _k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    _k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    _k32.CloseHandle.argtypes = [wintypes.HANDLE]
+__all__ = ["Kosut", "WorkerDied", "background", "map", "pool", "process", "threads"]
+log = logging.getLogger("kosut")
 
-    class _Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-        _fields_ = [("user_time", ctypes.c_int64 * 2), ("flags", wintypes.DWORD), ("working_set", ctypes.c_size_t * 2),
-                    ("processes", wintypes.DWORD), ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD * 2),
-                    ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
 
-    def _job(pid):
-        job = _k32.CreateJobObjectW(None, None)
-        limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        _k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))  # 9: extended limits
-        proc = _k32.OpenProcess(0x0101, False, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
-        ok = _k32.AssignProcessToJobObject(job, proc)
-        _k32.CloseHandle(proc)
+class _OS:
+    """Everything that differs by OS. A worker and every process its job starts form one tree that a single call
+    ends: on Windows a job object (kill-on-close, so the caller dying ends it too), on Linux and macOS the worker's
+    own process group, with a guard thread that ends it when the caller goes."""
+    windows = os.name == "nt"
+    if windows:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = k32.OpenProcess.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+        class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            _fields_ = [("user_time", ctypes.c_int64 * 2), ("flags", wintypes.DWORD),
+                        ("working_set", ctypes.c_size_t * 2), ("processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD * 2), ("io", ctypes.c_uint64 * 6),
+                        ("memory", ctypes.c_size_t * 4)]
+
+    @staticmethod
+    def cpus() -> int:
+        """Usable CPUs: the affinity mask, capped by a container's CPU limit (os.process_cpu_count() misses that)."""
+        cpus = os.process_cpu_count() or 1
+        try:
+            with open("/sys/fs/cgroup/cpu.max") as f:
+                quota, period = f.read().split()  # "200000 100000", or "max 100000"
+            return max(1, min(cpus, int(quota) // int(period)))
+        except (OSError, ValueError):  # not Linux, or no limit
+            return cpus
+
+    @staticmethod
+    def enter_worker(lifeline):
+        """In a new worker: its own process group, a lower priority, and the guard (Linux and macOS)."""
+        if not _OS.windows:
+            os.setsid()  # its own process group, so a stop reaches the job's children too
+            os.nice(10)  # below the caller, so the event loop gets the CPU first
+            threading.Thread(target=_OS._guard, args=(lifeline,), daemon=True).start()
+
+    @staticmethod
+    def _guard(lifeline):
+        with contextlib.suppress(EOFError, OSError):
+            lifeline.recv()  # nothing is ever sent: this returns when the caller closes the worker or dies
+        os.killpg(0, signal.SIGTERM)
+
+    @staticmethod
+    def hold(pid):
+        """The handle that holds a new worker's tree: a job object on Windows, None elsewhere (the group is the tree)."""
+        if not _OS.windows:
+            return None
+        k32 = _OS.k32
+        job = k32.CreateJobObjectW(None, None)
+        limits = _OS.Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))  # 9: extended
+        proc = k32.OpenProcess(0x0101, False, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
+        ok = k32.AssignProcessToJobObject(job, proc)
+        k32.CloseHandle(proc)
         if not ok:
             raise ctypes.WinError(ctypes.get_last_error())
         return job
 
+    @staticmethod
+    def stop(pid, job):
+        """End the tree: at once on Windows, SIGTERM to the group on Linux and macOS (a job may catch it)."""
+        if job:
+            _OS.k32.TerminateJobObject(job, 1)
+        elif not _OS.windows:
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except OSError:  # still starting (no group yet), or only a dead leader left (macOS says EPERM)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGTERM)  # before its setsid a worker has started nothing
+
+    @staticmethod
+    def release(job):
+        """Let the tree go: closing the job object ends it (Linux and macOS: closing the lifeline does)."""
+        if job:
+            _OS.k32.CloseHandle(job)
+
 
 # MARK: inside a worker process
-def _guard(lifeline):
-    """Linux and macOS: when the caller closes the worker or dies, end the worker's process group."""
-    with contextlib.suppress(EOFError, OSError):
-        lifeline.recv()  # nothing is ever sent: this returns when the caller's end closes
-    os.killpg(0, signal.SIGTERM)
-
-
 def _raise(error):
     raise error
 
 
 def _serve(jobs, lifeline):
     """A worker's loop: one job at a time until the caller closes the pipe."""
-    if os.name != "nt":
-        os.setsid()  # its own process group, so a stop reaches the job's children too
-        os.nice(10)  # below the caller, so the event loop gets the CPU first
-        threading.Thread(target=_guard, args=(lifeline,), daemon=True).start()
+    _OS.enter_worker(lifeline)
     while True:
         try:
             fn, args, kwargs = jobs.recv()
@@ -148,7 +185,7 @@ class _Worker:
         self.proc.start()
         theirs.close()
         their_lifeline.close()
-        self.job = _job(self.proc.pid) if os.name == "nt" else None
+        self.job = _OS.hold(self.proc.pid)
         self.tasks, self.idle_since, self.stopped = 0, 0.0, False
         # one waiter thread per worker: starting a thread per job cost ~120 us
         self.inbox: queue.SimpleQueue = queue.SimpleQueue()
@@ -179,14 +216,7 @@ class _Worker:
     def stop(self):
         """End the running job and every process it started."""
         self.stopped = True
-        if self.job:
-            _k32.TerminateJobObject(self.job, 1)
-        elif os.name != "nt":
-            try:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            except ProcessLookupError:  # still starting, before its setsid: it has started nothing, so end just it
-                with contextlib.suppress(ProcessLookupError):
-                    os.kill(self.proc.pid, signal.SIGTERM)
+        _OS.stop(self.proc.pid, self.job)
 
     def close(self):
         """End the worker and anything its jobs left running."""
@@ -194,9 +224,8 @@ class _Worker:
         self.inbox.put(None)  # stops the waiter thread
         self.jobs.close()
         self.lifeline.close()  # Linux and macOS: the worker's guard ends its group
-        if self.job:  # Windows: kill-on-close does the same
-            _k32.CloseHandle(self.job)
-            self.job = None
+        _OS.release(self.job)  # Windows: kill-on-close does the same
+        self.job = None
 
 
 async def _call(w, fn, args, kwargs, done):
@@ -250,9 +279,12 @@ class Kosut:
     """A pool of worker processes. The module-level calls use a default one."""
 
     def __init__(self, *, workers: int | None = None, max_tasks: int = 0, idle_timeout: float = 0):
-        """workers: jobs at once (default: all CPUs but one, left for the event loop). max_tasks: replace a worker
-        after this many jobs. idle_timeout: stop a worker idle this many seconds, to free its memory. 0 is off."""
-        self.workers = max(1, _cpus() - 1) if workers is None else workers
+        """workers: jobs and threads at once (default: $KOSUT_WORKERS, else all CPUs but one, left for the event
+        loop). max_tasks: replace a worker after this many jobs. idle_timeout: stop a worker idle this many seconds,
+        to free its memory. 0 is off."""
+        if workers is None:
+            workers = int(os.environ.get("KOSUT_WORKERS") or 0) or max(1, _OS.cpus() - 1)
+        self.workers = workers
         self.max_tasks, self.idle_timeout = max_tasks, idle_timeout
         if self.workers < 1 or max_tasks < 0 or idle_timeout < 0:
             raise ValueError("workers must be at least 1, and max_tasks and idle_timeout not negative")
@@ -306,6 +338,15 @@ class Kosut:
                 t.add_done_callback(lambda t: t.cancelled() or t.exception())  # read it, so asyncio does not warn
             raise
         return [x for chunk in results for x in chunk]
+
+    def threads[T, R](self, fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
+        """[fn(x) for x in items] on up to `workers` threads, order kept, for sync code: calls that wait (I/O, a
+        subprocess), or CPU work on free-threaded Python. From async code, await asyncio.to_thread instead."""
+        items = list(items)
+        if len(items) < 2:
+            return [fn(x) for x in items]
+        with ThreadPoolExecutor(min(len(items), self.workers)) as ex:
+            return list(ex.map(fn, items))
 
     async def process[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
         """Run fn(*args, **kwargs) in a fresh process, so its crash or memory stays its own."""
@@ -379,3 +420,4 @@ _default = Kosut()
 pool = _default.pool
 map = _default.map  # shadows the builtin on purpose: kosut.map
 process = _default.process
+threads = _default.threads

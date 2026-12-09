@@ -18,6 +18,7 @@ async def main() -> None:
     assert_type(await kosut.pool(square, 3, times=2), int)
     assert_type(await kosut.process(square, 3), int)
     assert_type(await kosut.map(square, range(3)), list[int])
+    assert_type(kosut.threads(square, range(3)), list[int])
     assert_type(await kosut.pool(functools.partial(scale, by=3.0), 1.0), float)
     await kosut.pool(square, "3")  # pyrefly: ignore[bad-argument-type]  a wrong argument is caught
     await kosut.pool(square)  # pyrefly: ignore[missing-argument]  so is a missing one

@@ -3,7 +3,7 @@
 # kosut
 
 Run heavy work from asyncio without blocking the event loop: worker processes with cancel, timeouts and crash
-isolation, behind four calls. No dependencies.
+isolation, and threads, behind five calls. No dependencies.
 
 ```bash
 uv add kosut
@@ -34,6 +34,7 @@ if __name__ == "__main__":  # needed: workers import this file
 | run it over many items | `await kosut.map(fn, items)` |
 | run a long job, or one that may crash or leak memory | `await kosut.process(fn, *args, **kwargs)` |
 | run a program (a CLI, a compiled binary) | `await kosut.process(run_tool, args)`, where `run_tool` calls `subprocess.run` |
+| map over threads in sync code: calls that wait (I/O, a subprocess), or CPU work on free-threaded Python | `kosut.threads(fn, items)` |
 | start a coroutine and not wait for it | `kosut.background(coro)` |
 | keep heavy jobs from starving light ones | a second pool: `kosut.Kosut(workers=2)` |
 
@@ -79,7 +80,7 @@ async with kosut.Kosut(workers=1) as k:   # its workers stop when the block ends
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `workers` | CPUs - 1 | `pool` and `map` jobs at once; extra jobs wait their turn. `process` is not capped |
+| `workers` | `$KOSUT_WORKERS`, else CPUs - 1 | `pool` and `map` jobs, and `threads`, at once; extra jobs wait their turn. `process` is not capped |
 | `max_tasks` | 0 (off) | replace a worker after this many jobs |
 | `idle_timeout` | 0 (off) | stop a worker idle this many seconds, to free its memory |
 
@@ -104,7 +105,7 @@ await asyncio.gather(*(k.pool(predict, 0) for _ in range(k.workers)))
 # a fresh process per job, at most 4 at once
 fresh = kosut.Kosut(workers=4, max_tasks=1)
 
-# calls that only wait (files, sockets): asyncio already has this
+# one call that only waits (a file, a socket), from async code: asyncio already has this
 await asyncio.to_thread(read_file, path)
 ```
 

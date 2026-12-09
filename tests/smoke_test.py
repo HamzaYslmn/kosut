@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import weakref
 
@@ -150,6 +151,14 @@ async def main():
     assert await kosut.map(square, range(1000)) == [i * i for i in range(1000)]
     assert await kosut.map(square, []) == []
     assert await kosut.process(square, 5) == 25
+
+    # threads: order kept, at most `workers` at once; the default size comes from KOSUT_WORKERS
+    assert kosut.threads(square, range(5)) == [0, 1, 4, 9, 16] and kosut.threads(square, [3]) == [9]
+    names = kosut.Kosut(workers=2).threads(lambda _: (time.sleep(0.05), threading.current_thread().name)[1], range(6))
+    assert len(set(names)) == 2, names
+    os.environ["KOSUT_WORKERS"] = "3"
+    assert kosut.Kosut().workers == 3
+    del os.environ["KOSUT_WORKERS"]
 
     # a crash fails only its own job, the pool goes on
     crash, other = await asyncio.gather(kosut.pool(die), kosut.pool(slow_square, 4), return_exceptions=True)

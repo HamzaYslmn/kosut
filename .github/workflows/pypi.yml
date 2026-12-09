@@ -1,6 +1,6 @@
 name: pypi
 
-# Pushes to main and pull requests are tested; a version tag matching pyproject (v0.1.0) also publishes.
+# Pushes to main and pull requests are tested; a version tag matching pyproject (v1.0.0) also publishes.
 on:
   push:
     branches: [main]

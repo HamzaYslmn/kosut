@@ -54,7 +54,9 @@ async with asyncio.timeout(60):
 The OS then ends the job with every process it started: `SIGTERM` to its process group on Linux and macOS (a job can
 catch it to clean up; one that ignores it gets `SIGKILL` 5 s later), at once on Windows. A cancelled `pool` job's
 worker is replaced by a fresh one. The same happens if your program exits or crashes with jobs running, or a worker
-crashes: nothing is left behind, and your program's exit waits at most 5 s.
+crashes: nothing is left behind, and your program's exit waits at most 5 s. If your program is killed outright on
+Linux or macOS, a child of the job that ignores `SIGTERM` can outlive it, and a job deep in C code stops when that
+code returns.
 
 A thread cannot be stopped: a cancelled `kosut.thread` returns at once and the call runs on, and exit does not wait for
 it. A process that left the job's group (a daemon, a new session) is not ended. The timeout also counts the wait for a
@@ -65,8 +67,6 @@ free worker and a new worker's start (about 0.3 s, more with heavy imports).
 - An exception in a job is raised at the `await`, with the worker's traceback attached.
 - A worker crash (segfault, out of memory) fails only its own job, with `kosut.WorkerDied` (`.exitcode`, `.pid`);
   the pool replaces the worker. A worker that dies before it serves says so (`.starting`), with the guard hint.
-- A worker still starting after 10 s is logged once as a warning; it is not stopped, since a slow import only needs
-  time.
 - `sys.exit()` in a job comes back as a `RuntimeError`; it never stops your program.
 
 ## Settings

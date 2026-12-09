@@ -1,5 +1,6 @@
 """Run against the built wheel: `uv run --isolated --no-project --with dist/*.whl tests/smoke_test.py`."""
 import asyncio
+import contextlib
 import faulthandler
 import gc
 import os
@@ -77,9 +78,19 @@ def job_with_child(path):
     counting_child(path).wait()
 
 
-def counting_child(path):
-    return subprocess.Popen([sys.executable, "-c",
-                             f"import time\nfor i in range(600): open({path!r}, 'w').write(str(i)); time.sleep(0.05)"])
+def counting_child(path, ignore_term=False):
+    ignore = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)\n" if ignore_term else ""
+    return subprocess.Popen([sys.executable, "-c", f"{ignore}import time\n"
+                             f"for i in range(600): open({path!r}, 'w').write(str(i)); time.sleep(0.05)"])
+
+
+def leaves_stubborn_child(path, crash):
+    """Leaves a child that ignores SIGTERM, then returns or crashes: the child must still end."""
+    counting_child(path, ignore_term=True)
+    while not os.path.exists(path):
+        time.sleep(0.01)
+    if crash:
+        os._exit(3)
 
 
 def crash_with_child(path):
@@ -96,12 +107,26 @@ def touch(path):
 
 def ignores_term(path):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    open(path, "w").write("up")
+    open(path, "w").write(str(os.getpid()))
     time.sleep(60)
 
 
 def stop_iteration():
     raise StopIteration
+
+
+class ExitOnPickle:
+    def __reduce__(self):
+        raise SystemExit(3)
+
+
+class BadRepr(StopIteration):
+    def __repr__(self):
+        raise ValueError("a repr that raises")
+
+
+def raise_bad_repr():
+    raise BadRepr
 
 
 UNGUARDED = """import asyncio, os, kosut
@@ -136,6 +161,14 @@ async def starting(run, *args):
     del os.environ["KOSUT_TEST_SLOW_START"]
     (w,) = set(kosut._live) - before
     return w, task
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)  # a zombie counts: kosut must reap what it ends
+        return True
+    except OSError:
+        return False
 
 
 async def wait_until(check, what, limit=10):
@@ -187,6 +220,12 @@ async def main():
     assert isinstance(crash, kosut.WorkerDied) and crash.exitcode == 3, crash
     assert other == 16, other
     assert await kosut.pool(square, 3) == 9
+    async with kosut.Kosut(workers=1) as k:  # the dead worker's replacement starts at once, before the next job
+        with contextlib.suppress(kosut.WorkerDied):
+            await k.pool(die)
+        (spare,) = k._idle
+        await wait_until(lambda: spare.proc.pid is not None, "no replacement was started")
+        assert await k.pool(pid) == spare.proc.pid, "the next job did not use the replacement"
 
     # errors keep the worker's traceback; ones that do not unpickle arrive as text; WorkerDied crosses a pipe
     try:
@@ -302,6 +341,36 @@ async def main():
         except TimeoutError:
             raise AssertionError("a dead waiter thread hung the job")
 
+    # odd failures never leave a call waiting: a SystemExit while pickling the arguments, an error whose repr raises
+    async with kosut.Kosut(workers=1) as k:
+        for call in (lambda: k.pool(square, ExitOnPickle()), lambda: k.process(raise_bad_repr),
+                     lambda: kosut.thread(raise_bad_repr)):
+            try:
+                await asyncio.wait_for(call(), 15)
+                raise AssertionError("must raise")
+            except RuntimeError:
+                pass
+        assert await k.pool(square, 3) == 9, "a bad argument cost the worker"
+
+    # a child that ignores SIGTERM still ends after the grace: the job returned, or its worker crashed
+    for crash in (False, True):
+        beat = os.path.join(tempfile.mkdtemp(), "beat")
+        with contextlib.suppress(kosut.WorkerDied):
+            await kosut.process(leaves_stubborn_child, beat, crash)
+        await asyncio.sleep(kosut._GRACE)
+        await ended(beat, f"a child that ignores SIGTERM outlived its job (crash={crash})")
+
+    if os.name != "nt":  # a job running when its event loop closes still gets its SIGKILL, and is reaped
+        flag = os.path.join(tempfile.mkdtemp(), "flag")
+        k = kosut.Kosut(workers=1)
+
+        async def leave_running():
+            asyncio.ensure_future(k.pool(ignores_term, flag))
+            await wait_until(lambda: os.path.exists(flag) and open(flag).read(), "the job never started")
+        await asyncio.to_thread(asyncio.run, leave_running())
+        worker = int(open(flag).read())
+        await wait_until(lambda: not alive(worker), "a job outlived its closed loop", kosut._GRACE + 4)
+
     if os.name != "nt":  # a cancelled job that ignores SIGTERM is killed after the grace, and frees its slot
         flag = os.path.join(tempfile.mkdtemp(), "flag")
         async with kosut.Kosut(workers=1) as k:
@@ -362,6 +431,16 @@ async def main():
         raise AssertionError("a closed Kosut must refuse")
     except RuntimeError:
         pass
+    k = kosut.Kosut(workers=1)  # a job still waiting for a slot at close never starts
+    first, queued = asyncio.ensure_future(k.pool(slow_square, 2)), asyncio.ensure_future(k.pool(touch, "x"))
+    await asyncio.sleep(0)
+    k.close()
+    assert await first == 4
+    try:
+        await queued
+        raise AssertionError("a job queued before close ran after it")
+    except RuntimeError:
+        pass
 
     done = asyncio.Event()
 
@@ -412,6 +491,11 @@ async def check_driver(how):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["prints"]:  # pool workers that printed, then are ended at exit
+        async def prints():
+            await asyncio.gather(*(kosut.pool(print, "printed by a job") for _ in range(3)))
+        asyncio.run(prints())
+        sys.exit()
     if sys.argv[1:2] in (["exits"], ["dies"], ["thread"], ["ignores"]):
         # not asyncio.run, which would cancel the job: only kosut's exit hook may end it
         asyncio.new_event_loop().run_until_complete(child_driver(sys.argv[2], sys.argv[1]))
@@ -421,6 +505,8 @@ if __name__ == "__main__":
     took = asyncio.run(check_driver("exits"))
     assert took < 10, f"exit waited {took:.0f} s for a running job"
     asyncio.run(check_driver("dies"))
+    out = subprocess.run([sys.executable, __file__, "prints"], capture_output=True, text=True, timeout=60).stdout
+    assert out.count("printed by a job") == 3, f"a job's print was lost on a piped stdout: {out!r}"
     took = asyncio.run(check_driver("thread"))
     assert took < 10, f"exit waited {took:.0f} s for a thread call"
     if os.name != "nt":

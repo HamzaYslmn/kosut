@@ -1,17 +1,21 @@
 """Real-world uses of kosut, run against an installed kosut: `python tests/use_cases.py [case ...]`.
 
 Each case is one kind of workload: pure Python CPU work, a C extension (numpy), a Rust extension (pydantic_core),
-a Rust binary, subprocess trees, native crashes, bad pickles, cancel storms, nested and separate pools. A case whose tool is missing is skipped, not failed.
+a Rust binary, subprocess trees, native crashes, bad pickles, cancel storms, nested and separate pools, per-item deadlines,
+blocking calls on threads, a server under load, an I/O and CPU pipeline, Ctrl+C. A case whose tool is missing is skipped, not failed.
 """
 import asyncio
 import faulthandler
+import hashlib
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 
 import kosut
 
@@ -107,6 +111,40 @@ def exits(code):
 
 def nested(x):
     return asyncio.run(kosut.pool(square, x))  # a job that runs kosut itself
+
+
+def digests(chunks):
+    """A job that fans out over threads itself: hashlib releases the GIL."""
+    return kosut.threads(lambda c: hashlib.sha256(c).hexdigest(), chunks)
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+_calls = 0
+
+
+def bump():
+    global _calls
+    _calls += 1
+    return _calls
+
+
+COUNTER = "import sys, time\nfor i in range(600): open(sys.argv[1], 'w').write(str(i)); time.sleep(0.05)"
+
+
+async def interrupted(beat):
+    """The driver for ctrl_c_stops_everything: jobs with children, then it waits for Ctrl+C."""
+    for _ in range(3):
+        asyncio.ensure_future(kosut.pool(run_and_wait, [sys.executable, "-c", COUNTER, beat]))
+    await asyncio.sleep(120)
 
 
 # MARK: helpers
@@ -368,6 +406,130 @@ async def warm_model_per_worker():
     return f"3 workers warmed, 30 calls in {took * 1000:.0f} ms"
 
 
+@case
+async def per_item_deadlines():
+    """A batch where each item has its own deadline: the slow ones time out alone, the rest arrive, the pool goes on."""
+    async with kosut.Kosut(workers=4) as k:
+        await asyncio.gather(*(k.pool(slow, 0, 0.5) for _ in range(4)))  # warm: the deadlines then time jobs only
+
+        async def one(i):
+            async with asyncio.timeout(3):
+                return await k.pool(slow, i, 30 if i % 4 == 0 else 0.05)
+        t = time.perf_counter()
+        results = await asyncio.gather(*(one(i) for i in range(12)), return_exceptions=True)
+        took = time.perf_counter() - t
+        assert [i for i, r in enumerate(results) if isinstance(r, TimeoutError)] == [0, 4, 8], results
+        assert [r for r in results if not isinstance(r, BaseException)] == [i for i in range(12) if i % 4]
+        assert await asyncio.wait_for(k.pool(square, 3), 15) == 9
+    assert took < 5, f"the batch took {took:.1f} s"
+    return f"3 of 12 timed out, 9 arrived, in {took:.1f} s; the pool went on"
+
+
+@case
+async def blocking_calls_on_threads():
+    """Many calls that wait (files, sockets, sleep) at once: none queues behind another, the loop stays free."""
+    t = time.perf_counter()
+    _, lag = await max_lag_during(asyncio.gather(*(kosut.thread(time.sleep, 0.3) for _ in range(200))))
+    took = time.perf_counter() - t
+    assert took < 2, f"200 waiting calls took {took:.1f} s: they queued"
+    assert lag < 0.1, f"the event loop stalled {lag * 1000:.0f} ms"
+    return f"200 x 0.3 s waits in {took:.2f} s, worst loop lag {lag * 1000:.0f} ms"
+
+
+@case
+async def server_stays_responsive():
+    """An asyncio TCP server answers pings while the pool runs heavy CPU work."""
+    async def echo(reader, writer):
+        while line := await reader.readline():
+            writer.write(line)
+            await writer.drain()
+        writer.close()
+    server = await asyncio.start_server(echo, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.sockets[0].getsockname()[1])
+    await kosut.map(fib, [20] * kosut._default.workers)  # warm: the case times serving, not start-up
+    heavy = asyncio.ensure_future(kosut.map(fib, [30] * (2 * kosut._default.workers)))
+    waits = []
+    while not heavy.done() or len(waits) < 20:
+        t = time.perf_counter()
+        writer.write(b"ping\n")
+        await writer.drain()
+        assert await reader.readline() == b"ping\n"
+        waits.append(time.perf_counter() - t)
+        await asyncio.sleep(0.005)
+    await heavy
+    writer.close()
+    server.close()
+    worst = max(waits)
+    assert worst < 0.1, f"a ping waited {worst * 1000:.0f} ms behind CPU work"
+    return f"{len(waits)} pings during the work, worst {worst * 1000:.1f} ms"
+
+
+@case
+async def io_cpu_pipeline():
+    """Per file: read on a thread, compress on the pool, write on a thread; every file round-trips."""
+    d = tempfile.mkdtemp()
+    paths = [os.path.join(d, f"f{i}") for i in range(16)]
+    for i, path in enumerate(paths):
+        write(path, os.urandom(1000) * 1000 + bytes([i]))  # 1 MB, compressible
+
+    async def handle(path):
+        packed = await kosut.pool(zlib.compress, await kosut.thread(read, path), 6)
+        await kosut.thread(write, path + ".z", packed)
+    t = time.perf_counter()
+    await asyncio.gather(*(handle(p) for p in paths))
+    took = time.perf_counter() - t
+    assert all(zlib.decompress(read(p + ".z")) == read(p) for p in paths)
+    return f"16 MB read, compressed and written in {took:.2f} s"
+
+
+@case
+async def threads_inside_a_job():
+    """A pool job that fans out over threads (kosut.threads), the way a solver backfills its own work."""
+    chunks = [os.urandom(1 << 20) for _ in range(8)]
+    assert await kosut.pool(digests, chunks) == [hashlib.sha256(c).hexdigest() for c in chunks]
+    return "8 chunks hashed on threads inside a worker"
+
+
+@case
+async def results_as_they_finish():
+    """asyncio.as_completed over pool jobs: the quick ones arrive first."""
+    async with kosut.Kosut(workers=3) as k:
+        await asyncio.gather(*(k.pool(slow, 0, 0.3) for _ in range(3)))  # warm
+        jobs = [k.pool(slow, secs, secs) for secs in (0.9, 0.1, 0.5)]
+        order = [await job for job in asyncio.as_completed(jobs)]
+    assert order == [0.1, 0.5, 0.9], order
+    return "finished in the order of their length"
+
+
+@case
+async def ctrl_c_stops_everything():
+    """Ctrl+C on a program with jobs running: it exits within seconds and their children end."""
+    beat = tmp("beat")
+    flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    driver = subprocess.Popen([sys.executable, HERE, "--interrupted", beat], creationflags=flags)
+    try:
+        await until(lambda: os.path.exists(beat), "the jobs never started", 20)
+        t = time.perf_counter()
+        driver.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+        await asyncio.to_thread(driver.wait, 15)
+        took = time.perf_counter() - t
+    finally:
+        driver.kill()
+    await asyncio.sleep(0.5)
+    assert not counting(beat), "a job's child outlived Ctrl+C"
+    assert took < 8, f"Ctrl+C took {took:.1f} s to exit"
+    return f"exited {took:.1f} s after Ctrl+C, children gone"
+
+
+@case
+async def pool_keeps_state_process_forgets():
+    """Module state lives on in a warm worker, never across process() calls: pick per job."""
+    async with kosut.Kosut(workers=1) as k:
+        assert [await k.pool(bump) for _ in range(3)] == [1, 2, 3]
+    assert [await kosut.process(bump) for _ in range(2)] == [1, 1]
+    return "pool: 1, 2, 3; process: 1, 1"
+
+
 async def main(names):
     picked = [c for c in CASES if not names or c.__name__ in names]
     failed = 0
@@ -387,4 +549,6 @@ async def main(names):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--interrupted"]:
+        sys.exit(asyncio.run(interrupted(sys.argv[2])))
     sys.exit(asyncio.run(main(sys.argv[1:])))

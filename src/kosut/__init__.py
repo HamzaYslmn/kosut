@@ -18,6 +18,7 @@ import contextlib
 import contextvars
 import logging
 import multiprocessing
+import multiprocessing.util  # registers the stdlib's exit hook now, so kosut's below runs before it
 import os
 import pickle
 import queue
@@ -36,7 +37,6 @@ if os.name == "nt":
 __all__ = ["Kosut", "WorkerDied", "background", "map", "pool", "process", "thread", "threads"]
 log = logging.getLogger("kosut")
 _GRACE = 5  # seconds a stopped job gets to clean up after SIGTERM before SIGKILL (Linux and macOS)
-_SLOW = 10  # seconds of start-up after which kosut says, once, that a worker is still importing
 
 
 class _OS:
@@ -78,9 +78,13 @@ class _OS:
 
     @staticmethod
     def _guard(lifeline):
+        # ponytail: in-worker, so best effort when the caller dies hard: a leader that dies of the SIGTERM takes this
+        # thread with it, and C code holding the GIL keeps it from running. A normal close does not need it.
         with contextlib.suppress(EOFError, OSError):
             lifeline.recv()  # nothing is ever sent: this returns when the caller closes the worker or dies
         os.killpg(0, signal.SIGTERM)
+        time.sleep(_GRACE)  # still here: the job caught SIGTERM, and the caller may be gone
+        os.killpg(0, signal.SIGKILL)
 
     @staticmethod
     def hold(pid):
@@ -90,27 +94,29 @@ class _OS:
         k32 = _OS.k32
         job = k32.CreateJobObjectW(None, None)
         limits = _OS.Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))  # 9: extended
         proc = k32.OpenProcess(0x0101, False, pid)  # PROCESS_TERMINATE | PROCESS_SET_QUOTA
-        ok = k32.AssignProcessToJobObject(job, proc)
+        ok = (job and proc and k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+              and k32.AssignProcessToJobObject(job, proc))  # 9: extended limits
+        error = ctypes.get_last_error()
         k32.CloseHandle(proc)
-        if not ok:
+        if not ok:  # an uncontained worker would outlive its caller: refuse it
             k32.CloseHandle(job)
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise ctypes.WinError(error)
         return job
 
     @staticmethod
-    def stop(pid, job, hard=False):
-        """End the tree: at once on Windows; on Linux and macOS SIGTERM to the group (a job may catch it), or SIGKILL."""
+    def stop(proc, job):
+        """End the tree: at once on Windows; on Linux and macOS SIGTERM to the group (a job may catch it)."""
         if job:
             _OS.k32.TerminateJobObject(job, 1)
-        elif not _OS.windows:
-            sig = signal.SIGKILL if hard else signal.SIGTERM
+        elif _OS.windows:
+            proc.terminate()  # no job object (its setup failed): the worker alone
+        else:
             try:
-                os.killpg(pid, sig)
+                os.killpg(proc.pid, signal.SIGTERM)
             except OSError:  # still starting (no group yet), or only a dead leader left (macOS says EPERM)
                 with contextlib.suppress(OSError):
-                    os.kill(pid, sig)  # before its setsid a worker has started nothing
+                    proc.terminate()  # through the Process: it never signals a pid it already reaped
 
     @staticmethod
     def release(job):
@@ -136,7 +142,7 @@ def _trap(code, offset):
 
 _me = multiprocessing.current_process()
 if _me.name == "kosut-worker" and getattr(_me, "_inheriting", False):  # imported in a worker that is starting
-    with contextlib.suppress(ValueError):  # the tool id is taken: no trap, the slow-start warning still tells
+    with contextlib.suppress(ValueError):  # the tool id is taken: no trap; WorkerDied(.starting) still tells
         sys.monitoring.use_tool_id(4, "kosut")  # 0, 1, 2 and 5 belong to debuggers, coverage, profilers
         sys.monitoring.register_callback(4, sys.monitoring.events.PY_START, _trap)
         for _fn in (asyncio.BaseEventLoop.run_forever, asyncio.Runner.run):  # Runner.run: the C loop's way in
@@ -150,6 +156,8 @@ def _raise(error):
 def _serve(jobs, lifeline):
     """A worker's loop: one job at a time until the caller closes the pipe."""
     _OS.enter_worker(lifeline)
+    with contextlib.suppress(Exception):  # no stdout (pythonw)
+        sys.stdout.reconfigure(line_buffering=True)  # a stopped worker never flushes: each printed line goes out now
     try:
         jobs.send(None)  # the first word: the main file is imported and this worker serves
     except (EOFError, OSError):
@@ -203,43 +211,41 @@ class _RemoteTraceback(Exception):
 
 def _error(e):
     """e as an error a future accepts: a SystemExit must not stop the loop, a StopIteration is refused by asyncio."""
-    return e if isinstance(e, Exception) and not isinstance(e, StopIteration) else RuntimeError(f"the job raised {e!r}")
+    if isinstance(e, Exception) and not isinstance(e, StopIteration):
+        return e
+    try:
+        text = repr(e)
+    except Exception:  # a repr that raises must not leave the call waiting
+        text = type(e).__name__
+    return RuntimeError(f"the job raised {text}")
 
 
 _live: set = set()  # every worker, closed at exit
-_exit_hook = False
 
 
+@atexit.register  # before the stdlib's hook, which would wait for its children: exit never waits on a job
 def _close_all():
     """At exit: end every worker within one grace, so the stdlib's join of its children never waits on a job."""
     workers = list(_live)
     for w in workers:
-        w.close()  # Linux and macOS: the guard sends SIGTERM to the group; Windows: the job object ends it
-    deadline = time.monotonic() + _GRACE
+        w.close()
     for w in workers:
-        if w.proc.pid is not None:
-            w.proc.join(max(0, deadline - time.monotonic()))
-            if w.proc.exitcode is None:
-                _OS.stop(w.proc.pid, None, hard=True)
+        w.sweep()
 
 
 class _Worker:
     def __init__(self):
         """Make a worker; its own waiter thread starts the process, so nothing waits here or on a shared pool."""
-        global _exit_hook
         ctx = multiprocessing.get_context("spawn")  # the same on every OS
         self.jobs, theirs = ctx.Pipe()
         their_lifeline, self.lifeline = ctx.Pipe(duplex=False)
         self.proc = ctx.Process(target=_serve, args=(theirs, their_lifeline), name="kosut-worker")
         self.job, self.error, self.closed = None, None, False
-        self.stopped, self.ready, self.slow, self.born = 0.0, False, False, time.monotonic()
+        self.stopped, self.ready = 0.0, False
         # one waiter thread per worker: starting a thread per job cost ~120 us
         self.inbox: queue.SimpleQueue = queue.SimpleQueue()
         threading.Thread(target=self._wait, args=(theirs, their_lifeline), name="kosut-wait", daemon=True).start()
         _live.add(self)
-        if not _exit_hook:  # after multiprocessing's hook, so ours runs first and exit does not wait on workers
-            _exit_hook = True
-            atexit.register(_close_all)
 
     def _start(self, theirs, their_lifeline):
         try:
@@ -251,7 +257,7 @@ class _Worker:
             theirs.close()
             their_lifeline.close()
         if self.stopped and self.proc.pid is not None:  # stopped or closed while it was starting
-            _OS.stop(self.proc.pid, self.job)
+            self._end()
         if self.closed:
             _OS.release(self.job)
             self.job = None
@@ -270,30 +276,49 @@ class _Worker:
                     if reply is None:  # the worker's first word
                         self.ready = True
                         reply = self.jobs.recv()
-                except Exception as e:  # the worker died, or the job or result did not pickle
+                except BaseException as e:  # the worker died, or the job or result did not pickle
                     if isinstance(e, (EOFError, OSError)):  # the worker is gone or unusable: end what its job started
+                        self.proc.join(5)  # the exit code follows a pipe error; read before the stop's sweep reaps
                         self.stop()
-                        self.proc.join(5)  # the exit code follows a pipe error
                     code = self.proc.exitcode
-                    reply = e if code is None else WorkerDied(self.proc.pid, code, not self.ready)
+                    reply = _error(e) if code is None else WorkerDied(self.proc.pid, code, not self.ready)
             try:
                 loop.call_soon_threadsafe(finish, reply)
             except RuntimeError:  # the loop closed; nobody will take the worker back
                 self.close()
             del job, message, loop, finish, reply  # an idle worker keeps nothing of its last job
 
-    def stop(self, hard=False):
-        """End the running job and every process it started: SIGTERM once, SIGKILL when hard."""
-        if self.stopped and not hard:
+    def stop(self):
+        """End the running job and every process it started: SIGTERM now, SIGKILL to what is left after the grace."""
+        if not self.stopped:
+            self.stopped = time.monotonic()  # set before reading pid: the waiter reads it after the start
+            if self.proc.pid is not None:  # no pid yet: the waiter stops it right after the start
+                self._end()
+
+    def _end(self):
+        _OS.stop(self.proc, self.job)
+        if not _OS.windows:  # on a thread of its own: the loop may close, the waiter may be stuck in a send
+            threading.Thread(target=self.sweep, name="kosut-stop", daemon=True).start()
+
+    def sweep(self):
+        """Reap the stopped worker, then SIGKILL what is left of its group once the grace is over."""
+        if self.proc.pid is None:  # it never started
             return
-        self.stopped = self.stopped or time.monotonic()  # set before reading pid: the waiter reads it after the start
-        if self.proc.pid is not None:  # no pid yet: the waiter stops it right after the start
-            _OS.stop(self.proc.pid, self.job, hard)
+        until = self.stopped + _GRACE
+        self.proc.join(max(0, until - time.monotonic()))  # reaps it: no zombie
+        if _OS.windows:  # the job object ended the tree at once
+            return
+        with contextlib.suppress(OSError):  # the group is empty (a group id outlives its leader)
+            while time.monotonic() < until:
+                os.killpg(self.proc.pid, 0)
+                time.sleep(0.1)
+            os.killpg(self.proc.pid, signal.SIGKILL)
 
     def close(self):
         """End the worker and anything its jobs left running."""
         _live.discard(self)
-        self.closed, self.stopped = True, self.stopped or time.monotonic()
+        self.closed = True
+        self.stop()  # not left to the guard: a worker that leaves on the closed pipe first would skip it
         self.inbox.put(None)  # stops the waiter thread
         self.jobs.close()
         self.lifeline.close()  # Linux and macOS: the worker's guard ends its group
@@ -326,25 +351,17 @@ async def _call(w, fn, args, kwargs, done):
             value.__cause__ = _RemoteTraceback(tb) if tb else None
         fut.set_exception(value)
 
-    def watch():  # once a second while the job runs: kosut, not the waiter thread, decides that a worker is dead
+    def watch(watch):  # once a second while the job runs: a dead worker the waiter cannot see (a send blocked on it)
         if not busy:
             return
         if w.proc.pid is not None and not w.proc.is_alive():
             w.stop()
             finish(WorkerDied(w.proc.pid, w.proc.exitcode, not w.ready))
-            return
-        now = time.monotonic()
-        if w.stopped and now - w.stopped > _GRACE:
-            w.stop(hard=True)  # a cancelled job that ignored SIGTERM
-        if not (w.ready or w.slow) and now - w.born > _SLOW:
-            w.slow = True  # said once per worker
-            log.warning("kosut worker %s is still starting after %s s. It imports your main file first; code there "
-                        'outside `if __name__ == "__main__":` runs in every worker. Nothing was stopped: a slow import '
-                        "only needs time, and asyncio.timeout() bounds the call.", w.proc.pid, _SLOW)
-        loop.call_later(1, watch)
+        else:
+            loop.call_later(1, watch, watch)  # itself as the argument: a closure on itself would keep the result alive
 
     w.inbox.put(((fn, args, kwargs), loop, finish))
-    loop.call_later(1, watch)
+    loop.call_later(1, watch, watch)
     try:
         return await fut
     except BaseException:  # a cancel, an asyncio.timeout() running out, or the coroutine closed
@@ -407,7 +424,7 @@ class Kosut:
         return await _call(w, fn, args, kwargs, self._back_to_pool)
 
     async def map[T, R](self, fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
-        """[fn(x) for x in items] on the pool. One failure cancels the rest."""
+        """[fn(x) for x in items] on the pool. One failure cancels the rest. items is read in full first."""
         items = list(items)
         # 16 chunks per worker: 10000 tiny items 42x faster than one per job, uneven items as balanced (measured)
         size = max(1, len(items) // (16 * self.workers))
@@ -425,9 +442,7 @@ class Kosut:
         """[fn(x) for x in items] on up to `workers` threads, order kept, for sync code such as a job. From async
         code, await kosut.thread instead."""
         items = list(items)
-        if len(items) < 2:
-            return [fn(x) for x in items]
-        with concurrent.futures.ThreadPoolExecutor(min(len(items), self.workers)) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max(1, min(len(items), self.workers))) as ex:
             return list(ex.map(fn, items))
 
     async def process[**P, R](self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
@@ -436,9 +451,11 @@ class Kosut:
         return await _call(_Worker(), fn, args, kwargs, lambda w, alive: w.close())
 
     def _take(self):
+        if self._closed:  # closed while this job waited for a slot
+            raise RuntimeError("this Kosut is closed")
         while self._idle:
             w = self._idle.pop()  # most recently used first
-            if w.proc.is_alive():
+            if w.proc.pid is None or w.proc.is_alive():  # no pid yet: a replacement still starting
                 return w
             w.close()
         return _Worker()
@@ -449,6 +466,8 @@ class Kosut:
             self._idle.append(w)
         else:
             w.close()
+            if not alive and not self._closed and not self._idle:  # one spare starts now, not on the next job
+                self._idle.append(_Worker())  # (0.28 s saved, measured); one, so a mass cancel starts no storm
         self._slots.release()
 
 

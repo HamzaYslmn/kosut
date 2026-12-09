@@ -120,6 +120,38 @@ results = asyncio.run(kosut.map(f, xs))
 `tests/use_cases.py` runs kosut with C and Rust extensions, binaries, subprocess trees, real segfaults and thousands
 of cancels. Python 3.14+, tested on 3.14, 3.15 and free-threaded 3.14t.
 
+## Compared
+
+The same scenarios on kosut 1.0.2 and the libraries you would otherwise reach for, 4 workers each, Windows / Linux
+(Docker on the same desktop). Medians; the full tables, setup and every range are in
+[docs/benchmarks.md](https://github.com/HamzaYslmn/kosut/blob/main/docs/benchmarks.md).
+
+| | tiny job round trip | 20000 tiny jobs at once | worst loop stall meanwhile | map, 200000 items | 1 MB in and out |
+|---|---|---|---|---|---|
+| **kosut** | 87 / 259 us | 6716 / 2951 per s | 22 / 15 ms | 0.023 / 0.040 s | 2.5 / 3.0 ms |
+| ProcessPoolExecutor | 273 / 392 us | 2920 / 3469 per s | 12 / 3 ms | 0.053 / 0.066 s | 2.5 / 4.4 ms |
+| pebble | 240 / 376 us | 4743 / 4878 per s | 1 / 3 ms | 0.193 / 0.179 s | 2.6 / 3.6 ms |
+| loky | 360 / 439 us | 2755 / 3717 per s | 7 / 3 ms | 0.060 / 0.068 s | 2.7 / 4.5 ms |
+| anyio | 71 / 156 us | 16558 / 12026 per s | 271 / 192 ms | 0.024 / 0.023 s | 3.3 / 4.7 ms |
+| trio-parallel | 68 / 158 us | 14713 / 9382 per s | 0 / 0 ms | 0.022 / 0.025 s | 1.9 / 5.6 ms |
+| mpire | 218 / 351 us | 6605 / 4140 per s | 2 / 4 ms | 2.73 / 0.59 s | 2.7 / 4.6 ms |
+| aiomultiprocess | 46.8 / 10.5 ms | 12435 / 14567 per s | 570 / 220 ms | 8.6 / 11.4 s | 47 / 12 ms |
+
+| | next job after a cancel | timeout of a job that started a child | caller killed outright | exit with a job running | a worker crashes | `sys.exit()` in a job |
+|---|---|---|---|---|---|---|
+| **kosut** | 0.0005 s | child ended | nothing left | 0.02 s, nothing left | only that job fails | an ordinary error |
+| ProcessPoolExecutor | none in 15 s | job and child left running | all left running | waits for the job | the pool breaks | stops the caller |
+| pebble | 0.001 s | child left running | all left running | child left running | only that job fails | stops the caller |
+| loky | none in 15 s | job and child left running | all left running | waits for the job | the pool breaks | stops the caller |
+| anyio | 0.33 / 0.06 s | child left running | all left running | child left running | only that job fails | stops the caller |
+| trio-parallel | 0.31 / 0.07 s | child left running | all left running | child left running | only that job fails | stops the caller |
+| mpire | none in 15 s | job and child left running | all left running | child left running / hangs | the pool hangs | to its error callback |
+| aiomultiprocess | jobs never started | job and child left running | all left running | hangs | hangs | hangs |
+
+kosut is the only one that ends everything a job started, in every case. Its cost: tiny jobs pass through a thread
+on the caller's side, so anyio and trio-parallel move 2 to 4 times more of them per second, which stops mattering
+once a job runs for a few milliseconds.
+
 ## License
 
 [GNU AGPL v3](https://github.com/HamzaYslmn/kosut/blob/main/LICENSE) or later. Copyright (C) 2026 Hamza Yeşilmen.

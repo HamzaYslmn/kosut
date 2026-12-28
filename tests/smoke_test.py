@@ -79,6 +79,20 @@ class Blob:
     pass
 
 
+def childs_priority():
+    """The OS priority of a process that a job starts."""
+    if sys.platform == "linux" and os.nice(0) >= kosut._PRIORITY["low"]:  # out of memory: it goes before its caller
+        with open("/proc/self/oom_score_adj") as f:
+            assert f.read().strip() == "1000"
+    code = ("import os; print(os.nice(0))" if POSIX else
+            "import ctypes; print(ctypes.windll.kernel32.GetPriorityClass(ctypes.c_void_p(-1)))")  # -1: itself
+    return int(subprocess.run([sys.executable, "-c", code], capture_output=True, check=True).stdout)
+
+
+def starts_low():
+    return asyncio.run(kosut.Kosut(priority="low").process(childs_priority))
+
+
 def thread_name():
     return threading.current_thread().name
 
@@ -156,6 +170,16 @@ async def workers_setting():
     except ValueError:
         return
     raise AssertionError("workers=0 must be refused")
+
+
+@together
+async def priority_reaches_what_a_job_starts():
+    assert await kosut.process(childs_priority) == childs_priority(), "normal must change nothing"
+    for level in "low", "lowest":
+        async with kosut.Kosut(workers=1, priority=level) as k:
+            own = kosut._PRIORITY[level]
+            assert {await k.pool(childs_priority), await k.process(childs_priority)} == {own}
+            assert await k.process(starts_low) == own, "a job never starts anything above itself, or lowers it twice"
 
 
 @together
@@ -310,7 +334,7 @@ async def no_worker_can_be_made():
     """Out of handles: a crash is still reported, a job that needs a worker fails, and neither costs the slot."""
     async with kosut.Kosut(workers=1) as k:
         await k.pool(square, 1)
-        real, kosut._Worker = kosut._Worker, lambda: fail(OSError, "too many open files")
+        real, kosut._Worker = kosut._Worker, lambda priority: fail(OSError, "too many open files")
         try:
             await raises(kosut.WorkerDied, k.pool(os._exit, 3))
             await raises(OSError, k.pool(square, 3))

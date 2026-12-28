@@ -90,6 +90,23 @@ async with kosut.Kosut(workers=1) as k:   # its workers stop when the block ends
     await k.map(check, items)
 ```
 
+A heavy pool can give way to everything else:
+
+```python
+heavy = kosut.Kosut(priority="low")   # "normal" (the default), "low" or "lowest"
+await heavy.process(solve, job)       # full speed on an idle machine; steps back while others need the CPU
+```
+
+| | Windows | Linux, macOS |
+|---|---|---|
+| `normal` | unchanged | unchanged |
+| `low` | Below Normal | nice 10 |
+| `lowest` | Idle | nice 19 |
+
+It covers `pool`, `map`, `stream` and `process`, with every process a job starts, and needs no special rights. On Linux
+such a job is also the first to go when memory runs out.
+Outside a container, a Linux desktop may share the CPU per session first, which weakens the effect.
+
 `workers` is `$KOSUT_WORKERS`, else the CPUs less one (a container's cgroup v2 limit counts). It also caps `threads`.
 
 A `Kosut` serves one running event loop. One `asyncio.run` after another is fine, and the workers stay warm. A call

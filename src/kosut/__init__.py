@@ -11,6 +11,7 @@
 Cancel a call, or time it out with asyncio.timeout(), and the OS ends the job with every process it started:
 SIGTERM on Linux and macOS (a job may catch it to clean up; SIGKILL 5 s later), at once on Windows. No call waits
 forever on a dead worker. Another pool: Kosut(workers=2); the default pool's size: $KOSUT_WORKERS.
+Heavy jobs that give way to everything else: Kosut(priority="low").
 """
 import asyncio
 import atexit
@@ -33,7 +34,7 @@ import time
 import traceback
 from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable
 from multiprocessing.reduction import ForkingPickler
-from typing import Any
+from typing import Any, Literal
 
 __all__ = ["Kosut", "WorkerDied", "background", "map", "pool", "process", "stream", "thread", "threads"]
 log = logging.getLogger("kosut")
@@ -41,6 +42,8 @@ _GRACE = 5  # seconds a stopped job gets to clean up after SIGTERM before SIGKIL
 
 
 _WINDOWS = os.name == "nt"
+# what each level is to the OS: a priority class on Windows, a nice value on Linux and macOS; None: left as it is
+_PRIORITY = {"normal": None, "low": 0x4000, "lowest": 0x40} if _WINDOWS else {"normal": None, "low": 10, "lowest": 19}
 
 # A worker and every process its job starts form one tree that a single call ends: a job object on Windows, the
 # worker's own process group on Linux and macOS.
@@ -71,11 +74,14 @@ if _WINDOWS:
             starting = multiprocessing.context.get_spawning_popen()
             return multiprocessing.connection.PipeConnection, (starting.duplicate_for_child(self.pipe.fileno()),)
 
-    def _hold(proc):
+    def _hold(proc, priority):
         """Put a new worker in a job object of its own; it is kill-on-close, so the caller dying ends the tree too."""
         job = _k32.CreateJobObjectW(None, None)
         job = job and subprocess.Handle(job)  # closes itself with its last user, so never while a stop uses it
         limits = _Limits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if level := _PRIORITY[priority]:  # inside a job of a lower level, the lower one holds
+            limits.flags |= 0x20  # JOB_OBJECT_LIMIT_PRIORITY_CLASS
+            limits.priority[0] = level
         if not (job and _k32.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits))  # 9: extended
                 and _k32.AssignProcessToJobObject(job, proc.sentinel)):  # the sentinel is the process handle
             raise ctypes.WinError(ctypes.get_last_error())  # an uncontained worker would outlive its caller: refuse it
@@ -125,11 +131,15 @@ def _text(e):
     return "".join(traceback.format_exception_only(e)).strip()
 
 
-def _serve(jobs):
+def _serve(jobs, priority):
     """A worker's loop: one job at a time until the caller closes the pipe."""
     if _WINDOWS:
         signal.signal(signal.SIGINT, signal.SIG_IGN)  # a console sends Ctrl+C to workers too; it is the caller's
     else:
+        if level := _PRIORITY[priority]:  # what the job starts inherits both lines
+            os.setpriority(os.PRIO_PROCESS, 0, max(level, os.getpriority(os.PRIO_PROCESS, 0)))  # never up: not allowed
+            with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:  # Linux only
+                f.write("1000")  # when memory runs out this one goes, not the caller
         os.setsid()  # its own process group: a stop reaches the job's children too, Ctrl+C reaches none of them
         if signal.SIGINT in signal.sigpending():  # a Ctrl+C from before that, blocked by _wait
             signal.sigwait({signal.SIGINT})
@@ -221,11 +231,13 @@ def _close_all():
 
 
 class _Worker:
-    def __init__(self):
+    def __init__(self, priority):
         """Make a worker; its own waiter thread starts the process, so nothing waits here or on a shared pool."""
         ctx = multiprocessing.get_context("spawn")  # the same on every OS
         self.jobs, theirs = ctx.Pipe()
-        self.proc = ctx.Process(target=_serve, args=(_ForWorker(theirs) if _WINDOWS else theirs,), name="kosut-worker")
+        self.priority = priority
+        self.proc = ctx.Process(target=_serve, args=(_ForWorker(theirs) if _WINDOWS else theirs, priority),
+                                name="kosut-worker")
         self.job, self.stopped, self.ready = None, 0.0, False
         self.reply = None  # the running job's future
         # one waiter thread per worker: starting a thread per job cost ~120 us
@@ -281,7 +293,7 @@ class _Worker:
                         raise RuntimeError("kosut: the program is exiting")
                     self.proc.start()  # blocks during spawn, which is why it runs here
                     if _WINDOWS:
-                        self.job = _hold(self.proc)
+                        self.job = _hold(self.proc, self.priority)
                 except Exception as e:  # every job sent to this worker fails with it
                     error, self.stopped = e, time.monotonic()
             if self.stopped:  # while it was starting
@@ -373,14 +385,17 @@ def _chunk(fn, items):
 class Kosut:
     """A pool of worker processes. The module-level calls use a default one."""
 
-    def __init__(self, *, workers: int | None = None):
+    def __init__(self, *, workers: int | None = None, priority: Literal["normal", "low", "lowest"] = "normal"):
         """workers: pool jobs and threads at once (default: $KOSUT_WORKERS, else all CPUs but one, left for the
-        event loop)."""
+        event loop). priority: of its worker processes and what they start; a lower one gives way on a busy CPU."""
         if workers is None:
             workers = int(os.environ.get("KOSUT_WORKERS") or 0) or max(1, _cpus() - 1)
         if workers < 1:
             raise ValueError("workers must be at least 1")
+        if priority not in _PRIORITY:
+            raise ValueError(f"priority must be one of {', '.join(_PRIORITY)}")
         self.workers = workers
+        self.priority = priority
         self._idle: list[_Worker] = []
         self._loop = self._slots = None  # set per event loop by _enter
         self._closed = False
@@ -458,7 +473,7 @@ class Kosut:
         """Run fn(*args, **kwargs) in a fresh process, so its crash or memory stays its own. Not capped."""
         if self._closed:
             raise RuntimeError("this Kosut is closed")
-        return await _Worker().call(_Worker.stop, fn, args, kwargs)
+        return await _Worker(self.priority).call(_Worker.stop, fn, args, kwargs)
 
     def _take(self):
         if self._closed:  # closed while this job waited for a slot
@@ -468,7 +483,7 @@ class Kosut:
             if not w.stopped and w.proc.exitcode is None:
                 return w
             w.stop()
-        return _Worker()
+        return _Worker(self.priority)
 
     def _back_to_pool(self, w, slots):
         """A pool job ended: free the slot, and keep the worker unless it died or was stopped."""
@@ -479,7 +494,7 @@ class Kosut:
             self._idle.append(w)
         if not self._idle and not self._closed:  # it was stopped: one spare starts now, not on the next job
             with contextlib.suppress(Exception):  # out of handles or threads: the next job tries again, and reports it
-                self._idle.append(_Worker())  # (0.28 s saved, measured); one, so a mass cancel starts no storm
+                self._idle.append(_Worker(self.priority))  # (0.28 s saved, measured); one: a mass cancel starts no storm
 
 
 async def thread[**P, R](fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:

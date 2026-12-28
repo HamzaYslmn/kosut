@@ -175,6 +175,7 @@ async def workers_setting():
 @together
 async def priority_reaches_what_a_job_starts():
     assert await kosut.process(childs_priority) == childs_priority(), "normal must change nothing"
+    assert await kosut.low.process(childs_priority) == kosut._PRIORITY["low"]
     for level in "low", "lowest":
         async with kosut.Kosut(workers=1, priority=level) as k:
             own = kosut._PRIORITY[level]

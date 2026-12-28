@@ -11,7 +11,7 @@
 Cancel a call, or time it out with asyncio.timeout(), and the OS ends the job with every process it started:
 SIGTERM on Linux and macOS (a job may catch it to clean up; SIGKILL 5 s later), at once on Windows. No call waits
 forever on a dead worker. Another pool: Kosut(workers=2); the default pool's size: $KOSUT_WORKERS.
-Heavy jobs that give way to everything else: Kosut(priority="low").
+Heavy jobs that give way to everything else: kosut.low.process(fn, *args), and .pool, .map and .stream alike.
 """
 import asyncio
 import atexit
@@ -36,7 +36,7 @@ from collections.abc import AsyncGenerator, Callable, Coroutine, Iterable
 from multiprocessing.reduction import ForkingPickler
 from typing import Any, Literal
 
-__all__ = ["Kosut", "WorkerDied", "background", "map", "pool", "process", "stream", "thread", "threads"]
+__all__ = ["Kosut", "WorkerDied", "background", "low", "map", "pool", "process", "stream", "thread", "threads"]
 log = logging.getLogger("kosut")
 _GRACE = 5  # seconds a stopped job gets to clean up after SIGTERM before SIGKILL (Linux and macOS)
 
@@ -540,3 +540,4 @@ map = _default.map  # shadows the builtin on purpose: kosut.map
 process = _default.process
 stream = _default.stream
 threads = _default.threads
+low = Kosut(priority="low")  # a pool of its own, so low jobs never take a normal job's place; no process until used
